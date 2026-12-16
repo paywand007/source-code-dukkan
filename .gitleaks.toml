@@ -1,0 +1,8 @@
+# Secret scanning rules for this repository.
+# The Week 6 exercise contains fake keys on purpose, so the week6/ folder is skipped.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Course material with fake keys"
+paths = ['''week6/''']

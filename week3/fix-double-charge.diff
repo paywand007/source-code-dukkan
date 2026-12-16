@@ -1,0 +1,135 @@
+diff --git src/checkout/placeOrder.test.ts src/checkout/placeOrder.test.ts
+index ac65e3e..4cf665b 100644
+--- src/checkout/placeOrder.test.ts
++++ src/checkout/placeOrder.test.ts
+@@ -8,17 +8,32 @@ import {
+   TimeoutError,
+ } from "./placeOrder";
+ 
+-// A fake payment provider that records every charge it makes.
++// A fake payment provider that behaves like a real one:
++// the same idempotency key is only charged once.
+ class FakeGateway implements PaymentGateway {
+-  charges: { amountIqd: number; cardToken: string }[] = [];
+-  constructor(private behaviour: "ok" | "always-timeout" = "ok") {}
++  charges: { amountIqd: number; cardToken: string; key: string }[] = [];
++  private calls = 0;
++  constructor(
++    private behaviour: "ok" | "always-timeout" | "late-answer" | "card-declined" = "ok"
++  ) {}
+ 
+-  async charge(amountIqd: number, cardToken: string): Promise<string> {
++  async charge(amountIqd: number, cardToken: string, key: string): Promise<string> {
++    this.calls++;
+     if (this.behaviour === "always-timeout") {
+       throw new TimeoutError("no answer from provider");
+     }
+-    this.charges.push({ amountIqd, cardToken });
+-    return `PAY-${this.charges.length}`;
++    if (this.behaviour === "card-declined") {
++      throw new Error("card declined");
++    }
++    const existing = this.charges.findIndex((c) => c.key === key);
++    if (existing === -1) {
++      this.charges.push({ amountIqd, cardToken, key });
++    }
++    // "late-answer": the first call charges the card but answers too late.
++    if (this.behaviour === "late-answer" && this.calls === 1) {
++      throw new TimeoutError("answered too late");
++    }
++    return `PAY-${this.charges.findIndex((c) => c.key === key) + 1}`;
+   }
+ }
+ 
+@@ -49,12 +64,21 @@ describe("placeOrder", () => {
+     expect(store.orders).toHaveLength(0);
+   });
+ 
+-  // ---------------------------------------------------------------
+-  // YOUR TESTS: add your three unusual inputs below.
+-  // Example ideas: a provider that is slow to answer, or a store
+-  // that fails to save. Count the charges and the saved orders.
+-  // ---------------------------------------------------------------
+-  it.todo("my unusual input 1");
+-  it.todo("my unusual input 2");
+-  it.todo("my unusual input 3");
++  it("charges only once when the provider answers too late", async () => {
++    const gateway = new FakeGateway("late-answer");
++    const store = new MemoryStore();
++    await placeOrder("C-1", 250000, "tok_123", gateway, store, 0);
++
++    expect(gateway.charges).toHaveLength(1);
++    expect(store.orders).toHaveLength(1);
++  });
++
++  it("does not retry a declined card", async () => {
++    const gateway = new FakeGateway("card-declined");
++    const store = new MemoryStore();
++    await expect(
++      placeOrder("C-1", 250000, "tok_123", gateway, store, 0)
++    ).rejects.toThrow("card declined");
++    expect(store.orders).toHaveLength(0);
++  });
+ });
+diff --git src/checkout/placeOrder.ts src/checkout/placeOrder.ts
+index 6981f19..214ee32 100644
+--- src/checkout/placeOrder.ts
++++ src/checkout/placeOrder.ts
+@@ -4,8 +4,12 @@
+ // Charges the customer's card and saves the order.
+ 
+ export interface PaymentGateway {
+-  /** Charges the card. Returns the payment id. May throw TimeoutError. */
+-  charge(amountIqd: number, cardToken: string): Promise<string>;
++  /**
++   * Charges the card. Returns the payment id. May throw TimeoutError.
++   * If the same idempotencyKey is sent twice, the provider charges only once
++   * and returns the first payment id.
++   */
++  charge(amountIqd: number, cardToken: string, idempotencyKey: string): Promise<string>;
+ }
+ 
+ export interface OrderStore {
+@@ -31,21 +35,25 @@ function sleep(ms: number): Promise<void> {
+ 
+ /**
+  * Tries to charge the card up to 3 times.
+- * The payment provider sometimes takes too long to answer,
+- * so we try again when that happens.
++ * Only timeouts are retried, and every attempt uses the same idempotency key,
++ * so the provider never charges the customer twice for one order.
+  */
+ async function chargeWithRetry(
+   gateway: PaymentGateway,
+   amountIqd: number,
+   cardToken: string,
++  idempotencyKey: string,
+   delayMs: number
+ ): Promise<string> {
+   let lastError: unknown;
+ 
+   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+     try {
+-      return await gateway.charge(amountIqd, cardToken);
++      return await gateway.charge(amountIqd, cardToken, idempotencyKey);
+     } catch (error) {
++      if (!(error instanceof TimeoutError)) {
++        throw error;
++      }
+       lastError = error;
+       if (attempt < MAX_ATTEMPTS) {
+         await sleep(delayMs * attempt);
+@@ -68,10 +76,11 @@ export async function placeOrder(
+     throw new Error("Amount must be positive");
+   }
+ 
+-  const paymentId = await chargeWithRetry(gateway, amountIqd, cardToken, delayMs);
++  const orderId = `ORD-${customerId}-${Date.now()}`;
++  const paymentId = await chargeWithRetry(gateway, amountIqd, cardToken, orderId, delayMs);
+ 
+   const order: Order = {
+-    orderId: `ORD-${Date.now()}`,
++    orderId,
+     customerId,
+     amountIqd,
+     paymentId,
