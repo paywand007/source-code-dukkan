@@ -13,28 +13,53 @@ export interface CartLine {
 export type RateFetcher = () => Promise<number>;
 
 // Cache the exchange rate so we do not call the rates service for every product.
-const CACHE_TTL_SECONDS = 600; // 10 minutes
+const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+// How long a known good rate may still be served once the rates service starts
+// failing, measured from the fetch that produced it. See week5/spec-a2-rate-cache.md.
+const MAX_STALE_MS = 60 * 60 * 1000; // 1 hour
 
 let cachedRate: number | null = null;
-let cachedAt = 0;
+let cachedAt = 0; // milliseconds, the same unit as `now`
+
+/** A rate we are willing to show a customer. 0, negatives, NaN and Infinity are not. */
+function isUsableRate(rate: number): boolean {
+  return Number.isFinite(rate) && rate > 0;
+}
 
 /**
  * Returns the USD -> IQD rate, using a 10-minute cache.
  * `now` is a timestamp in milliseconds (defaults to Date.now()).
+ *
+ * If the rates service fails or returns an unusable rate, the last good rate is
+ * served instead, for up to an hour after the fetch that produced it. Beyond that,
+ * and when there is no good rate at all, this throws rather than guess.
  */
 export async function getRate(
   fetchRate: RateFetcher,
   now: number = Date.now()
 ): Promise<number> {
-  const ageSeconds = now / 1000 - cachedAt;
+  const ageMs = now - cachedAt;
 
-  if (cachedRate !== null && ageSeconds < CACHE_TTL_SECONDS) {
+  if (cachedRate !== null && ageMs < CACHE_TTL_MS) {
     return cachedRate;
   }
 
-  cachedRate = await fetchRate();
-  cachedAt = now;
-  return cachedRate;
+  try {
+    const rate = await fetchRate();
+    if (!isUsableRate(rate)) {
+      throw new Error(`Rates service returned an unusable rate: ${rate}`);
+    }
+    cachedRate = rate;
+    cachedAt = now;
+    return rate;
+  } catch (error) {
+    // Fall back to the last good rate. `cachedAt` is deliberately left alone, so
+    // a run of failures cannot keep pushing the hour forward.
+    if (cachedRate !== null && ageMs < MAX_STALE_MS) {
+      return cachedRate;
+    }
+    throw error;
+  }
 }
 
 /** Test helper: clears the cache between tests. */
@@ -53,6 +78,11 @@ export function roundToNearest250(amountIqd: number): number {
 
 /** Price of one cart line in IQD, rounded for display. */
 export function lineTotalIqd(line: CartLine, rate: number): number {
+  if (!Number.isInteger(line.quantity) || line.quantity <= 0) {
+    throw new RangeError(
+      `Quantity must be a whole number above zero, got ${line.quantity}`
+    );
+  }
   const unitPriceIqd = roundToNearest250(line.priceUsd * rate);
   return unitPriceIqd * line.quantity;
 }
